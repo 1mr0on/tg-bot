@@ -1,12 +1,12 @@
 """
-Telegram bot: Instagram video -> Telegram round video message (video note).
+Telegram bot: Instagram/YouTube video download, plus a Gemini AI assistant.
 
 Flow:
-1. User sends an Instagram link (post/reel) to the bot.
-2. Bot downloads the video with yt-dlp.
-3. Bot converts the video to a square clip (ffmpeg crop+scale, max 60s)
-   because Telegram only accepts square video for "video note" messages.
-4. Bot sends it back as a circular video message (send_video_note).
+1. Instagram link -> bot downloads with yt-dlp, crops to square (ffmpeg,
+   max 60s) and sends it back as a round video message (video note).
+2. YouTube link -> bot downloads with yt-dlp and sends it back as a
+   regular video.
+3. Any other text -> answered by the Gemini AI assistant.
 
 Requirements:
     pip install -r requirements.txt
@@ -53,6 +53,10 @@ gemini_client = genai.Client(api_key=GEMINI_API_KEY) if GEMINI_API_KEY else None
 INSTAGRAM_URL_RE = re.compile(
     r"(https?://(?:www\.)?instagram\.com/[^\s]+)", re.IGNORECASE
 )
+YOUTUBE_URL_RE = re.compile(
+    r"(https?://(?:www\.|m\.)?(?:youtube\.com/(?:watch\?v=|shorts/)\S+|youtu\.be/\S+))",
+    re.IGNORECASE,
+)
 
 MAX_VIDEO_NOTE_DURATION = 60  # seconds, Telegram's hard limit for video notes
 VIDEO_NOTE_SIZE = 384  # px, square side length (Telegram allows up to 640)
@@ -60,19 +64,20 @@ VIDEO_NOTE_SIZE = 384  # px, square side length (Telegram allows up to 640)
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     await update.message.reply_text(
-        "Salom! Menga Instagram video (post/reel) havolasini yuboring, "
-        "men uni yuklab olib, Telegram dumaloq video (video message) "
-        "formatida qaytaraman.\n\n"
+        "Salom! Menga Instagram video (post/reel) havolasini yuborsangiz, "
+        "uni yuklab olib, Telegram dumaloq video (video message) "
+        "formatida qaytaraman. YouTube havolasini yuborsangiz, "
+        "video sifatida yuklab beraman.\n\n"
         "Boshqa har qanday xabar yozsangiz, AI sifatida javob beraman."
     )
 
 
-def download_instagram_video(url: str, dest_dir: str) -> Path:
+def download_video(url: str, dest_dir: str) -> Path:
     """Blocking call: downloads the video with yt-dlp, returns the file path."""
     outtmpl = str(Path(dest_dir) / "source.%(ext)s")
     ydl_opts = {
         "outtmpl": outtmpl,
-        "format": "mp4/bestvideo+bestaudio/best",
+        "format": "bestvideo[height<=720]+bestaudio/best[height<=720]/best",
         "merge_output_format": "mp4",
         "quiet": True,
         "no_warnings": True,
@@ -124,17 +129,26 @@ async def to_video_note(src_path: Path, dest_dir: str) -> Path:
 
 async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     text = update.message.text or ""
-    match = INSTAGRAM_URL_RE.search(text)
-    if not match:
-        await ask_gemini(update, text)
+
+    ig_match = INSTAGRAM_URL_RE.search(text)
+    if ig_match:
+        await handle_instagram(update, ig_match.group(1))
         return
 
-    url = match.group(1)
+    yt_match = YOUTUBE_URL_RE.search(text)
+    if yt_match:
+        await handle_youtube(update, yt_match.group(1))
+        return
+
+    await ask_gemini(update, text)
+
+
+async def handle_instagram(update: Update, url: str) -> None:
     status_msg = await update.message.reply_text("Video yuklab olinmoqda...")
 
     with tempfile.TemporaryDirectory() as tmp_dir:
         try:
-            source_path = await asyncio.to_thread(download_instagram_video, url, tmp_dir)
+            source_path = await asyncio.to_thread(download_video, url, tmp_dir)
         except Exception as exc:
             logger.exception("Download failed")
             await status_msg.edit_text(f"Videoni yuklab bo'lmadi: {exc}")
@@ -152,6 +166,29 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         try:
             with open(round_path, "rb") as video_file:
                 await update.message.reply_video_note(video_note=video_file)
+        except Exception as exc:
+            logger.exception("Sending failed")
+            await status_msg.edit_text(f"Yuborishda xatolik: {exc}")
+            return
+
+        await status_msg.delete()
+
+
+async def handle_youtube(update: Update, url: str) -> None:
+    status_msg = await update.message.reply_text("YouTube video yuklab olinmoqda...")
+
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        try:
+            source_path = await asyncio.to_thread(download_video, url, tmp_dir)
+        except Exception as exc:
+            logger.exception("Download failed")
+            await status_msg.edit_text(f"Videoni yuklab bo'lmadi: {exc}")
+            return
+
+        await status_msg.edit_text("Yuborilmoqda...")
+        try:
+            with open(source_path, "rb") as video_file:
+                await update.message.reply_video(video=video_file, supports_streaming=True)
         except Exception as exc:
             logger.exception("Sending failed")
             await status_msg.edit_text(f"Yuborishda xatolik: {exc}")
