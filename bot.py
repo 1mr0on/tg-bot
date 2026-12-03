@@ -83,6 +83,10 @@ def download_video(url: str, dest_dir: str) -> Path:
         "no_warnings": True,
         "noplaylist": True,
         "max_filesize": 50 * 1024 * 1024,  # 50 MB, Bot API upload limit
+        # YouTube blocks plain datacenter requests asking to "sign in";
+        # pretending to be the Android/iOS app client avoids that check
+        # for ordinary (non age-restricted, non-private) videos.
+        "extractor_args": {"youtube": {"player_client": ["android", "ios", "tv"]}},
     }
     with yt_dlp.YoutubeDL(ydl_opts) as ydl:
         ydl.download([url])
